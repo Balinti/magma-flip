@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Magma Flip - Free HTML5 Game</title>
+<meta name="description" content="Play Magma Flip - Tap to flip gravity and guide a lava rider through rising magma chambers while grabbing random powerups.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Magma Flip">
+<meta property="og:description" content="Slam through fault lines, collect heat crystals, and dive deeper into the magma core. How deep can you go?">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/magma-flip/">
+<meta name="theme-color" content="#ff4500">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:#1a0000;display:flex;justify-content:center;align-items:center;overflow:hidden;font-family:'Segoe UI',sans-serif;touch-action:none}
+#wrap{position:relative;width:100%;max-width:420px;height:100%;max-height:750px}
+canvas{position:absolute;top:0;left:0;width:100%;height:100%;display:block}
+#ui{position:absolute;top:0;left:0;width:100%;pointer-events:none}
+.score-display{position:absolute;top:16px;left:0;right:0;text-align:center;color:#fff;font-size:14px;font-weight:700;text-shadow:0 0 12px #ff6a00,0 2px 4px rgba(0,0,0,.8);letter-spacing:1px}
+#depth-label{font-size:28px;color:#ffcc00;display:block}
+#chain-label{font-size:13px;color:#ff9944;display:block;min-height:18px}
+#challenge-banner{position:absolute;top:0;left:0;right:0;background:rgba(139,0,0,.9);color:#ffcc00;font-size:13px;font-weight:700;text-align:center;padding:6px 12px;letter-spacing:.5px;border-bottom:2px solid #ff4500}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="ui">
+    <div class="score-display">
+      <span id="depth-label"></span>
+      <span id="chain-label"></span>
+    </div>
+  </div>
+  <div id="challenge-banner" style="display:none"></div>
+</div>
+<script>
+// ─── SETUP ───────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+const depthLabel = document.getElementById('depth-label');
+const chainLabel = document.getElementById('chain-label');
+const banner = document.getElementById('challenge-banner');
+
+let W, H, DPR;
+function resize() {
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ─── CHALLENGE URL PARAM ──────────────────────────────────────────────────────
+const urlParams = new URLSearchParams(location.search);
+const challengeDepth = parseInt(urlParams.get('challenge') || '0');
+if (challengeDepth > 0) {
+  banner.style.display = 'block';
+  banner.textContent = `🔥 CHALLENGE: Beat depth ${challengeDepth}!`;
+}
+
+// ─── STORAGE ─────────────────────────────────────────────────────────────────
+const LS = {
+  get: k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+
+function getBest() { return LS.get('magmaflip_best') || 0; }
+function setBest(v) { LS.set('magmaflip_best', v); }
+function getDeathCount() { return LS.get('magmaflip_deaths') || 0; }
+function incDeathCount() { LS.set('magmaflip_deaths', getDeathCount() + 1); }
+function getDailyBest() {
+  const day = new Date().toDateString();
+  const d = LS.get('magmaflip_daily') || {};
+  if (d.day !== day) return 0;
+  return d.best || 0;
+}
+function setDailyBest(v) {
+  const day = new Date().toDateString();
+  const d = LS.get('magmaflip_daily') || {};
+  if (d.day !== day || v > (d.best || 0)) LS.set('magmaflip_daily', { day, best: v });
+}
+
+// ─── GAME STATE ───────────────────────────────────────────────────────────────
+let state = 'start'; // start | playing | gameover
+let depth, cracks, chainCount, multiplier, crystalTotal, surgeLabel;
+let deathCount = 0;
+let lastBestDepth = 0;
+
+// Camera
+let camY; // world-Y of top of visible screen
+
+// Rider
+const RIDER_RADIUS = 14;
+let rider; // { x, y, vy, slamming, bouncing, driftPhase, driftAmp, hotTimer, crackAnim }
+
+// Layers
+const LAYER_H = 80;
+let layers; // array of layer objects
+let nextLayerY; // world-Y of next layer to generate
+
+// Particles
+let particles;
+// Floating score popups
+let floatTexts;
+// Screen shake
+let shake = 0;
+// HitStop
+let hitStop = 0;
+// Background hue
+let bgHue = 20;
+// Speed lines (surge/molten)
+let speedLines;
+// Milestone flash
+let milestoneFlash; // { text, timer }
+// Surge/molten background flash
+let surgeFlash = 0;
+// Overlay flash (warm pulse on fault slam)
+let warmFlash = 0;
+// Death explosion
+let deathExploded = false;
+// Whiteout
+let whiteout = 0;
+// Shake dir
+let shakeX = 0, shakeY = 0;
+
+// Ad timing
+let showAdFrame = false;
+
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+const GRAVITY_UP = -0.18; // buoyancy (upward)
+const SLAM_VY = 9;        // downward velocity on tap
+const BOUNCE_VY = -9;     // bounce up on crust hit
+const DRIFT_AMP_BASE = 80;
+const DRIFT_PERIOD_BASE = 2000; // ms
+
+const MILESTONES = {10:'IRON VEIN REACHED',25:'BASALT CORE',50:'MANTLE BREACH',75:'OUTER CORE',100:'INNER CORE'};
+
+// ─── LAYER GENERATION ────────────────────────────────────────────────────────
+function getFaultWidth(d) {
+  if (d <= 10) return 0.40;
+  if (d <= 25) return 0.32;
+  if (d <= 45) return 0.28;
+  if (d <= 65) return 0.26;
+  return 0.22;
+}
+function getDriftSpeed(d) {
+  if (d <= 10) return 1.0;
+  if (d <= 25) return 1.25;
+  if (d <= 45) return 1.5;
+  if (d <= 65) return 1.7;
+  return 2.0;
+}
+function isDoubleLayer(d) { return d >= 26; }
+function isMovingFault(d) { return d >= 46; }
+function isPhantomCrust(d) { return d >= 66; }
+
+function makeFault(d, layerY) {
+  const fw = getFaultWidth(d);
+  // Fault center: random within middle 70% of width
+  const margin = (W * 0.15);
+  const cx = margin + Math.random() * (W - margin * 2);
+  const hasCrystal = Math.random() < 0.35;
+  const crystalInCenter = d <= 10;
+  const crystalX = hasCrystal
+    ? (crystalInCenter ? cx : cx + (Math.random() - 0.5) * W * fw * 0.7)
+    : null;
+  const hasPhantom = isPhantomCrust(d) && Math.random() < 0.4;
+  const phantomX = hasPhantom
+    ? ((Math.random() < 0.5 ? cx - W * fw * 0.7 : cx + W * fw * 0.7) + (Math.random() - 0.5) * 30)
+    : null;
+  const movingFault = isMovingFault(d);
+  return {
+    cx, fw, crystalX, crystalCollected: false,
+    phantom: hasPhantom, phantomX,
+    moving: movingFault,
+    movingPhase: Math.random() * Math.PI * 2,
+    movingAmp: W * 0.1,
+    movingSpeed: 0.9 + Math.random() * 0.5,
+    layerY
+  };
+}
+
+function makeLayer(d, worldY) {
+  const double = isDoubleLayer(d) && Math.random() < 0.45;
+  const faults = [makeFault(d, worldY)];
+  if (double) faults.push(makeFault(d, worldY + LAYER_H * 0.5));
+  const hue = Math.max(0, 20 - d * 0.15); // shifts from orange to dark red
+  return { d, worldY, faults, cleared: false, shards: [], hue, crumble: 0 };
+}
+
+function generateLayers(untilY) {
+  while (nextLayerY < untilY + H * 2) {
+    depth++;
+    layers.push(makeLayer(depth, nextLayerY));
+    nextLayerY += LAYER_H;
+  }
+}
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+function initGame() {
+  depth = 0;
+  cracks = 0;
+  chainCount = 0;
+  multiplier = 1;
+  crystalTotal = 0;
+  surgeLabel = '';
+  camY = 0;
+  deathExploded = false;
+  whiteout = 0;
+  shake = 0; shakeX = 0; shakeY = 0;
+  hitStop = 0;
+  warmFlash = 0;
+  surgeFlash = 0;
+  bgHue = 20;
+  milestoneFlash = null;
+  particles = [];
+  floatTexts = [];
+  speedLines = [];
+  layers = [];
+  nextLayerY = H * 0.6; // first layer Y in world coords
+  // Generate initial layers
+  generateLayers(H * 3);
+
+  rider = {
+    x: W / 2,
+    y: H * 0.3,
+    vy: 0,
+    slamming: false,
+    bouncing: false,
+    driftPhase: 0,
+    hotTimer: 0,
+    crackAnim: 0
+  };
+  depthLabel.textContent = '';
+  chainLabel.textContent = '';
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+let inputDown = false;
+function handleInput() {
+  if (state === 'start') { state = 'playing'; initGame(); return; }
+  if (state === 'gameover') { state = 'playing'; initGame(); return; }
+  if (state === 'playing') {
+    if (hitStop > 0) return;
+    // Slam down
+    rider.vy = SLAM_VY;
+    rider.slamming = true;
+    rider.bouncing = false;
+  }
+}
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); handleInput(); });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); handleInput(); }
+});
+
+// ─── PARTICLES ───────────────────────────────────────────────────────────────
+function spawnMagmaSplat(x, y) {
+  for (let i = 0; i < 8; i++) {
+    const angle = (i / 8) * Math.PI * 2;
+    const spd = 2 + Math.random() * 3;
+    particles.push({
+      x, y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd,
+      life: 1, maxLife: 1, r: 4 + Math.random() * 4,
+      hue: 20 + Math.random() * 40, type: 'magma'
+    });
+  }
+}
+function spawnShards(x, y, n, hue) {
+  for (let i = 0; i < n; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = 2 + Math.random() * 5;
+    particles.push({
+      x, y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd - 3,
+      life: 1, maxLife: 0.8 + Math.random() * 0.6,
+      r: 3 + Math.random() * 5,
+      hue: hue + Math.random() * 30, type: 'shard'
+    });
+  }
+}
+function spawnCrystalShards(x, y) {
+  for (let i = 0; i < 12; i++) {
+    const angle = (i / 12) * Math.PI * 2 + Math.random() * 0.4;
+    const spd = 3 + Math.random() * 5;
+    particles.push({
+      x, y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd,
+      life: 1, maxLife: 0.8 + Math.random() * 0.4,
+      r: 3 + Math.random() * 4,
+      hue: 50 + Math.random() * 20, type: 'crystal'
+    });
+  }
+}
+function spawnDeathExplosion(x, y) {
+  for (let i = 0; i < 20; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = 3 + Math.random() * 7;
+    particles.push({
+      x, y, vx: Math.cos(angle) * spd, vy: Math.sin(angle) * spd,
+      life: 1, maxLife: 1.2 + Math.random() * 0.8,
+      r: 5 + Math.random() * 8,
+      hue: 10 + Math.random() * 40, type: 'death'
+    });
+  }
+}
+function spawnLayerShards(layer) {
+  const y = layer.worldY - camY;
+  for (let i = 0; i < 6; i++) {
+    particles.push({
+      x: Math.random() * W, y: y,
+      vx: (Math.random() - 0.5) * 4,
+      vy: 1 + Math.random() * 3,
+      life: 1, maxLife: 0.7 + Math.random() * 0.5,
+      r: 8 + Math.random() * 12,
+      hue: layer.hue, type: 'layershard'
+    });
+  }
+}
+function spawnSpeedLines() {
+  for (let i = 0; i < 3; i++) {
+    speedLines.push({ x: Math.random() * W, y: -20, vy: 8 + Math.random() * 6, life: 1, len: 30 + Math.random() * 50 });
+  }
+}
+
+// ─── FLOAT TEXT ──────────────────────────────────────────────────────────────
+function addFloatText(x, y, text, color) {
+  floatTexts.push({ x, y, text, color, life: 1, vy: -1.5 });
+}
+
+// ─── CHAIN LOGIC ──────────────────────────────────────────────────────────────
+function updateChain(success) {
+  if (success) {
+    chainCount++;
+    if (chainCount >= 10) { multiplier = 3; surgeLabel = 'MOLTEN ×3'; }
+    else if (chainCount >= 5) { multiplier = 2; surgeLabel = 'SURGE ×2'; }
+    else { multiplier = 1; surgeLabel = ''; }
+  } else {
+    chainCount = 0;
+    multiplier = 1;
+    surgeLabel = '';
+  }
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────────
+let lastTime = 0;
+function update(dt) {
+  if (hitStop > 0) { hitStop -= dt; return; }
+
+  // Background hue drift
+  bgHue = Math.max(0, 20 - depth * 0.15);
+
+  // Rider physics
+  rider.vy += GRAVITY_UP; // buoyancy upward
+  rider.y += rider.vy;
+  rider.hotTimer = Math.max(0, rider.hotTimer - dt / 1000);
+
+  // Pendulum drift
+  rider.driftPhase += (dt / DRIFT_PERIOD_BASE) * getDriftSpeed(depth) * 2 * Math.PI;
+  const driftAmp = DRIFT_AMP_BASE * (0.8 + depth * 0.003);
+  rider.x = W / 2 + Math.sin(rider.driftPhase) * Math.min(driftAmp, W * 0.38);
+
+  // Clamp rider x
+  rider.x = Math.max(RIDER_RADIUS + 2, Math.min(W - RIDER_RADIUS - 2, rider.x));
+
+  // Camera follows rider (keeps rider in upper third)
+  const targetCamY = rider.y - H * 0.3;
+  camY += (targetCamY - camY) * 0.06;
+  if (camY < 0) camY = 0;
+
+  // Generate more layers
+  generateLayers(camY);
+
+  // Update moving faults
+  for (const layer of layers) {
+    for (const fault of layer.faults) {
+      if (fault.moving) {
+        fault.movingPhase += dt / 1000 * fault.movingSpeed * Math.PI * 2;
+        fault.cx = W / 2 + Math.sin(fault.movingPhase) * fault.movingAmp;
+        fault.cx = Math.max(W * fault.fw / 2 + 10, Math.min(W - W * fault.fw / 2 - 10, fault.cx));
+      }
+    }
+  }
+
+  // Collision with layers
+  for (const layer of layers) {
+    if (layer.cleared) continue;
+    for (const fault of layer.faults) {
+      const layerScreenY = layer.worldY - camY;
+      const riderScreenY = rider.y - camY;
+
+      // Check if rider passes through this fault's y position
+      if (rider.vy > 0 && riderScreenY + RIDER_RADIUS >= layerScreenY && riderScreenY < layerScreenY + 8) {
+        const faultLeft = fault.cx - W * fault.fw / 2;
+        const faultRight = fault.cx + W * fault.fw / 2;
+        const onFault = rider.x >= faultLeft && rider.x <= faultRight;
+
+        if (onFault) {
+          // SUCCESS: smash through fault
+          rider.slamming = false;
+          depth = layer.d;
+          const score = 1 * multiplier;
+          addFloatText(rider.x, riderScreenY - 20, `+${score}`, '#ffcc00');
+          warmFlash = 0.15;
+          spawnMagmaSplat(rider.x, layerScreenY + camY);
+          spawnLayerShards(layer);
+          updateChain(true);
+
+          // Crystal check
+          if (!fault.crystalCollected && fault.crystalX !== null) {
+            const cx = fault.crystalX;
+            if (Math.abs(rider.x - cx) < 25) {
+              fault.crystalCollected = true;
+              crystalTotal++;
+              spawnCrystalShards(cx, layerScreenY + camY);
+              addFloatText(cx, riderScreenY - 40, '+3', '#ffe066');
+              rider.hotTimer = 0.3;
+            }
+          }
+
+          // Milestone check
+          if (MILESTONES[depth]) {
+            milestoneFlash = { text: MILESTONES[depth], timer: 2.5 };
+          }
+
+          // Surge/molten visual
+          if (multiplier >= 2) { surgeFlash = 1; for (let i = 0; i < 4; i++) spawnSpeedLines(); }
+
+          layer.crumble = 1;
+          layer.cleared = true;
+
+          // Check if fault has second layer (handled by faults array)
+        } else {
+          // CRUST HIT
+          rider.vy = BOUNCE_VY;
+          rider.slamming = false;
+          rider.bouncing = true;
+          cracks++;
+          rider.crackAnim = 1;
+          hitStop = 80;
+          shake = 8;
+          warmFlash = 0;
+
+          updateChain(false);
+
+          if (cracks >= 3) {
+            // DEATH
+            triggerDeath();
+            return;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  // Rider flies off top (death)
+  if (rider.y - camY < -100) {
+    triggerDeath();
+    return;
+  }
+
+  // Shake decay
+  shake = Math.max(0, shake - dt * 0.06);
+  shakeX = shake > 0 ? (Math.random() - 0.5) * shake * 2 : 0;
+  shakeY = shake > 0 ? (Math.random() - 0.5) * shake * 2 : 0;
+
+  warmFlash = Math.max(0, warmFlash - dt * 0.008);
+  surgeFlash = Math.max(0, surgeFlash - dt * 0.001);
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.15;
+    p.life -= dt / (p.maxLife * 1000);
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // Float texts
+  for (let i = floatTexts.length - 1; i >= 0; i--) {
+    const f = floatTexts[i];
+    f.y += f.vy; f.life -= dt / 900;
+    if (f.life <= 0) floatTexts.splice(i, 1);
+  }
+
+  // Speed lines
+  for (let i = speedLines.length - 1; i >= 0; i--) {
+    const s = speedLines[i];
+    s.y += s.vy; s.life -= dt / 400;
+    if (s.life <= 0 || s.y > H + 60) speedLines.splice(i, 1);
+  }
+  if (multiplier >= 2 && Math.random() < 0.08) spawnSpeedLines();
+
+  // Milestone flash
+  if (milestoneFlash) {
+    milestoneFlash.timer -= dt / 1000;
+    if (milestoneFlash.timer <= 0) milestoneFlash = null;
+  }
+
+  // Whiteout fade
+  whiteout = Math.max(0, whiteout - dt * 0.006);
+
+  // UI
+  depthLabel.textContent = `DEPTH ${depth}`;
+  chainLabel.textContent = surgeLabel + (chainCount >= 3 ? ` | CHAIN ${chainCount}` : '');
+}
+
+function triggerDeath() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  spawnDeathExplosion(rider.x, rider.y - camY);
+  whiteout = 1;
+  shake = 12;
+  incDeathCount();
+  deathCount = getDeathCount();
+  if (depth > getBest()) setBest(depth);
+  setDailyBest(depth);
+  lastBestDepth = getBest();
+  deathExploded = true;
+  depthLabel.textContent = '';
+  chainLabel.textContent = '';
+}
+
+// ─── DRAW ─────────────────────────────────────────────────────────────────────
+function draw(now) {
+  ctx.save();
+  if (shake > 0) ctx.translate(shakeX, shakeY);
+
+  // Background gradient
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  const hue = bgHue;
+  grad.addColorStop(0, `hsl(${hue + 5},90%,15%)`);
+  grad.addColorStop(1, `hsl(${Math.max(0, hue - 10)},95%,8%)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Heat shimmer walls
+  drawWalls(now);
+
+  // Speed lines
+  if (multiplier >= 2) {
+    ctx.save();
+    ctx.globalAlpha = 0.18;
+    for (const s of speedLines) {
+      ctx.strokeStyle = `hsl(40,100%,70%)`;
+      ctx.lineWidth = 2;
+      ctx.globalAlpha = s.life * 0.25;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y);
+      ctx.lineTo(s.x, s.y + s.len);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Surge background flash
+  if (surgeFlash > 0) {
+    ctx.save();
+    ctx.globalAlpha = surgeFlash * 0.15;
+    const hueFlash = 30 + (1 - surgeFlash) * 30;
+    ctx.fillStyle = `hsl(${hueFlash},100%,60%)`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  if (state === 'start') { drawStart(); ctx.restore(); return; }
+
+  // Draw layers
+  for (const layer of layers) {
+    drawLayer(layer, now);
+  }
+
+  // Particles
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = `hsl(${p.hue},100%,${p.type === 'crystal' ? 75 : 60}%)`;
+    ctx.shadowColor = `hsl(${p.hue},100%,70%)`;
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    if (p.type === 'shard' || p.type === 'layershard') {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.life * 10);
+      ctx.fillRect(-p.r / 2, -p.r / 2, p.r, p.r * 1.6);
+      ctx.restore();
+    } else {
+      ctx.arc(p.x, p.y, p.r * Math.max(0.1, p.life), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Rider
+  if (state === 'playing' || (state === 'gameover' && !deathExploded)) drawRider(now);
+
+  // Float texts
+  for (const f of floatTexts) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, f.life);
+    ctx.fillStyle = f.color;
+    ctx.font = `bold 20px 'Segoe UI', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(0,0,0,.6)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.restore();
+  }
+
+  // Warm flash overlay
+  if (warmFlash > 0) {
+    ctx.save();
+    ctx.globalAlpha = warmFlash * 0.8;
+    ctx.fillStyle = 'rgba(255,120,0,0.15)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // Milestone flash
+  if (milestoneFlash) {
+    const t = milestoneFlash.timer;
+    const alpha = t > 2 ? 1 : t / 2;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#ffcc00';
+    ctx.font = `bold 22px 'Segoe UI', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ff4400';
+    ctx.shadowBlur = 20;
+    ctx.fillText(milestoneFlash.text, W / 2, H * 0.5);
+    ctx.font = `14px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = '#fff';
+    ctx.shadowBlur = 8;
+    ctx.fillText('MILESTONE REACHED', W / 2, H * 0.5 + 28);
+    ctx.restore();
+  }
+
+  // Whiteout
+  if (whiteout > 0) {
+    ctx.save();
+    ctx.globalAlpha = whiteout;
+    ctx.fillStyle = '#fff8e0';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  if (state === 'gameover') drawGameOver();
+
+  ctx.restore();
+}
+
+function drawWalls(now) {
+  const t = now * 0.0005;
+  ctx.save();
+  ctx.globalAlpha = 0.12;
+  for (let side = 0; side < 2; side++) {
+    const xBase = side === 0 ? 0 : W;
+    const wallW = 28;
+    for (let y = -LAYER_H; y < H + LAYER_H; y += 4) {
+      const worldY = y + camY;
+      const s1 = Math.sin(worldY * 0.02 + t) * 10;
+      const s2 = Math.sin(worldY * 0.013 + t * 0.7) * 7;
+      const offset = s1 + s2;
+      const hue = bgHue + Math.random() * 10;
+      ctx.fillStyle = `hsl(${hue},90%,40%)`;
+      if (side === 0) ctx.fillRect(offset, y, wallW, 5);
+      else ctx.fillRect(W - wallW + offset * -1, y, wallW, 5);
+    }
+  }
+  ctx.restore();
+}
+
+function drawLayer(layer, now) {
+  const screenY = layer.worldY - camY;
+  if (screenY < -LAYER_H || screenY > H + LAYER_H) return;
+
+  for (const fault of layer.faults) {
+    const faultLeft = fault.cx - W * fault.fw / 2;
+    const faultRight = fault.cx + W * fault.fw / 2;
+
+    // Left crust slab
+    if (faultLeft > 0) {
+      const grad = ctx.createLinearGradient(0, screenY, 0, screenY + 10);
+      grad.addColorStop(0, `hsl(${layer.hue},80%,25%)`);
+      grad.addColorStop(1, `hsl(${layer.hue},70%,15%)`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, screenY - 3, faultLeft, 10);
+      // Hot glow edge
+      ctx.save();
+      ctx.globalAlpha = 0.4;
+      ctx.fillStyle = `hsl(${layer.hue + 20},100%,50%)`;
+      ctx.fillRect(faultLeft - 3, screenY - 3, 3, 10);
+      ctx.restore();
+    }
+
+    // Right crust slab
+    if (faultRight < W) {
+      const grad = ctx.createLinearGradient(0, screenY, 0, screenY + 10);
+      grad.addColorStop(0, `hsl(${layer.hue},80%,25%)`);
+      grad.addColorStop(1, `hsl(${layer.hue},70%,15%)`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(faultRight, screenY - 3, W - faultRight, 10);
+      ctx.save();
+      ctx.globalAlpha = 0.4;
+      ctx.fillStyle = `hsl(${layer.hue + 20},100%,50%)`;
+      ctx.fillRect(faultRight, screenY - 3, 3, 10);
+      ctx.restore();
+    }
+
+    // Fault line glow (the gap)
+    ctx.save();
+    ctx.globalAlpha = 0.25;
+    const faultGrad = ctx.createLinearGradient(faultLeft, 0, faultRight, 0);
+    faultGrad.addColorStop(0, 'transparent');
+    faultGrad.addColorStop(0.3, `hsl(30,100%,60%)`);
+    faultGrad.addColorStop(0.7, `hsl(30,100%,60%)`);
+    faultGrad.addColorStop(1, 'transparent');
+    ctx.fillStyle = faultGrad;
+    ctx.fillRect(faultLeft, screenY - 3, W * fault.fw, 10);
+    ctx.restore();
+
+    // Phantom crust (glows like fault but is crust)
+    if (fault.phantom && fault.phantomX !== null) {
+      const pw = W * fault.fw * 0.6;
+      const pl = fault.phantomX - pw / 2;
+      const pr = fault.phantomX + pw / 2;
+      ctx.save();
+      ctx.globalAlpha = 0.22;
+      const phGrad = ctx.createLinearGradient(pl, 0, pr, 0);
+      phGrad.addColorStop(0, 'transparent');
+      phGrad.addColorStop(0.5, `hsl(30,100%,55%)`);
+      phGrad.addColorStop(1, 'transparent');
+      ctx.fillStyle = phGrad;
+      ctx.fillRect(pl, screenY - 3, pw, 10);
+      // Draw crust underneath phantom
+      ctx.globalAlpha = 0.5;
+      ctx.fillStyle = `hsl(${layer.hue},70%,20%)`;
+      ctx.fillRect(pl, screenY - 3, pw, 10);
+      ctx.restore();
+    }
+
+    // Crystal
+    if (!fault.crystalCollected && fault.crystalX !== null) {
+      const cx = fault.crystalX;
+      const cy = screenY;
+      const pulse = 1 + Math.sin(now * 0.006) * 0.15;
+      ctx.save();
+      ctx.shadowColor = '#ffe066';
+      ctx.shadowBlur = 14 * pulse;
+      ctx.fillStyle = `hsl(50,100%,70%)`;
+      ctx.beginPath();
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(now * 0.002);
+      // Diamond shape
+      ctx.moveTo(0, -8 * pulse);
+      ctx.lineTo(5 * pulse, 0);
+      ctx.lineTo(0, 8 * pulse);
+      ctx.lineTo(-5 * pulse, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      ctx.restore();
+    }
+  }
+}
+
+function drawRider(now) {
+  const sx = rider.x;
+  const sy = rider.y - camY;
+  const squeeze = rider.vy > 2 ? 1 + (rider.vy - 2) * 0.04 : 1;
+  const squeezeX = 1 / Math.sqrt(squeeze);
+  const hue = rider.hotTimer > 0 ? 55 : (cracks === 0 ? 15 : cracks === 1 ? 10 : 5);
+  const glow = rider.hotTimer > 0 ? '#fff' : `hsl(${hue + 20},100%,60%)`;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.scale(squeezeX, squeeze);
+
+  // Glow ring
+  ctx.shadowColor = glow;
+  ctx.shadowBlur = 20 + (rider.hotTimer > 0 ? 15 : 0);
+
+  // Rider body
+  const bodyGrad = ctx.createRadialGradient(-3, -4, 2, 0, 0, RIDER_RADIUS);
+  bodyGrad.addColorStop(0, rider.hotTimer > 0 ? '#fff' : `hsl(${hue + 30},100%,80%)`);
+  bodyGrad.addColorStop(0.5, `hsl(${hue},100%,55%)`);
+  bodyGrad.addColorStop(1, `hsl(${hue - 10},90%,30%)`);
+  ctx.fillStyle = bodyGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, RIDER_RADIUS, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crack overlay
+  if (cracks > 0) {
+    ctx.globalAlpha = cracks * 0.35;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    if (cracks >= 1) { ctx.moveTo(-4, -6); ctx.lineTo(2, 4); ctx.stroke(); }
+    if (cracks >= 2) { ctx.moveTo(5, -3); ctx.lineTo(-2, 6); ctx.stroke(); }
+    ctx.restore();
+    ctx.restore();
+    return;
+  }
+
+  ctx.restore();
+
+  // Crack anim flash
+  if (rider.crackAnim > 0) {
+    rider.crackAnim = Math.max(0, rider.crackAnim - 0.05);
+    ctx.save();
+    ctx.globalAlpha = rider.crackAnim * 0.5;
+    ctx.strokeStyle = '#ff4400';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx, sy, RIDER_RADIUS + 6 * rider.crackAnim, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function drawStart() {
+  // Title
+  ctx.save();
+  ctx.textAlign = 'center';
+  // Title glow
+  ctx.shadowColor = '#ff6600';
+  ctx.shadowBlur = 30;
+  ctx.font = `bold 52px 'Segoe UI', sans-serif`;
+  const grd = ctx.createLinearGradient(W / 2 - 120, 0, W / 2 + 120, 0);
+  grd.addColorStop(0, '#ff4500');
+  grd.addColorStop(0.5, '#ffcc00');
+  grd.addColorStop(1, '#ff6600');
+  ctx.fillStyle = grd;
+  ctx.fillText('MAGMA', W / 2, H * 0.32);
+  ctx.fillText('FLIP', W / 2, H * 0.32 + 56);
+
+  ctx.shadowBlur = 0;
+  ctx.font = `16px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,200,100,.7)';
+  ctx.fillText('Slam through fault lines. Collect crystals.', W / 2, H * 0.52);
+  ctx.fillText('Avoid the crust.', W / 2, H * 0.52 + 22);
+
+  // Tap prompt
+  const pulse = 0.7 + Math.sin(Date.now() * 0.004) * 0.3;
+  ctx.globalAlpha = pulse;
+  ctx.font = `bold 20px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = '#ff6600';
+  ctx.shadowBlur = 10;
+  ctx.fillText('TAP TO START', W / 2, H * 0.7);
+  ctx.restore();
+
+  // Best score
+  const best = getBest();
+  if (best > 0) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font = `14px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = 'rgba(255,180,60,.8)';
+    ctx.fillText(`Best Depth: ${best}`, W / 2, H * 0.78);
+    ctx.restore();
+  }
+
+  // Challenge banner note
+  if (challengeDepth > 0) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font = `13px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = '#ffcc00';
+    ctx.fillText(`Challenge: Reach depth ${challengeDepth}!`, W / 2, H * 0.84);
+    ctx.restore();
+  }
+
+  // Draw decorative rider
+  ctx.save();
+  const pulse2 = 1 + Math.sin(Date.now() * 0.003) * 0.05;
+  ctx.translate(W / 2, H * 0.43);
+  ctx.shadowColor = '#ff6600';
+  ctx.shadowBlur = 20;
+  const bg = ctx.createRadialGradient(-3, -4, 2, 0, 0, 16);
+  bg.addColorStop(0, '#ffcc00');
+  bg.addColorStop(0.5, '#ff6a00');
+  bg.addColorStop(1, '#8b2000');
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.arc(0, 0, 16 * pulse2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawGameOver() {
+  // Semi-transparent overlay
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,0,0,0.82)';
+  ctx.fillRect(0, 0, W, H);
+
+  const cx = W / 2;
+  const best = lastBestDepth;
+  const isNewBest = depth >= best;
+  const dailyBest = getDailyBest();
+
+  // Shockwave ring
+  if (whiteout <= 0) {
+    const ringPulse = ((Date.now() % 1200) / 1200);
+    ctx.save();
+    ctx.globalAlpha = (1 - ringPulse) * 0.4;
+    ctx.strokeStyle = '#ff6a00';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(cx, H * 0.28, ringPulse * 80, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.textAlign = 'center';
+
+  // DEPTH REACHED
+  ctx.font = `bold 16px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,150,80,.8)';
+  ctx.fillText('DEPTH REACHED', cx, H * 0.2);
+
+  ctx.font = `bold 72px 'Segoe UI', sans-serif`;
+  const depthGrad = ctx.createLinearGradient(cx - 80, 0, cx + 80, 0);
+  depthGrad.addColorStop(0, '#ff4500');
+  depthGrad.addColorStop(0.5, isNewBest ? '#ffee00' : '#ff9900');
+  depthGrad.addColorStop(1, '#ff4500');
+  ctx.fillStyle = depthGrad;
+  ctx.shadowColor = '#ff6600';
+  ctx.shadowBlur = 25;
+  ctx.fillText(`${depth}`, cx, H * 0.33);
+  ctx.shadowBlur = 0;
+
+  // New best tag
+  if (isNewBest && depth > 0) {
+    ctx.font = `bold 18px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = '#ffee00';
+    ctx.shadowColor = '#ff8800';
+    ctx.shadowBlur = 12;
+    ctx.fillText('✦ NEW BEST ✦', cx, H * 0.39);
+    ctx.shadowBlur = 0;
+  } else {
+    ctx.font = `14px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = 'rgba(255,180,80,.7)';
+    ctx.fillText(`Your best: ${best}`, cx, H * 0.39);
+  }
+
+  // Stats
+  ctx.font = `13px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,160,60,.75)';
+  const statsY = H * 0.44;
+  const chainStr = chainCount >= 10 ? 'MOLTEN ×3' : chainCount >= 5 ? 'SURGE ×2' : '';
+  const statsText = `${crystalTotal} crystal${crystalTotal !== 1 ? 's' : ''} collected${chainStr ? ' | ' + chainStr : ''}`;
+  ctx.fillText(statsText, cx, statsY);
+  if (dailyBest > 0) {
+    ctx.fillStyle = 'rgba(255,220,100,.6)';
+    ctx.fillText(`Daily best: ${dailyBest}`, cx, statsY + 18);
+  }
+
+  // RETRY button
+  const btnY = H * 0.58;
+  const btnW = 200, btnH = 52;
+  const btnX = cx - btnW / 2;
+  const btnPulse = 1 + Math.sin(Date.now() * 0.005) * 0.03;
+  ctx.save();
+  ctx.translate(cx, btnY + btnH / 2);
+  ctx.scale(btnPulse, btnPulse);
+  ctx.translate(-cx, -(btnY + btnH / 2));
+  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+  btnGrad.addColorStop(0, '#ff5500');
+  btnGrad.addColorStop(1, '#cc2200');
+  ctx.fillStyle = btnGrad;
+  ctx.shadowColor = '#ff4400';
+  ctx.shadowBlur = 18;
+  roundRect(ctx, btnX, btnY, btnW, btnH, 12);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.font = `bold 22px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = '#fff';
+  ctx.fillText('RETRY', cx, btnY + 34);
+  ctx.restore();
+
+  // Share button
+  const shareY = btnY + btnH + 14;
+  ctx.fillStyle = 'rgba(255,255,255,.15)';
+  roundRect(ctx, cx - 90, shareY, 180, 38, 10);
+  ctx.fill();
+  ctx.font = `bold 15px 'Segoe UI', sans-serif`;
+  ctx.fillStyle = 'rgba(255,200,100,.9)';
+  ctx.fillText('SHARE DEPTH', cx, shareY + 25);
+
+  // Register clicks
+  canvas._retryBtn = { x: btnX, y: btnY, w: btnW, h: btnH };
+  canvas._shareBtn = { x: cx - 90, y: shareY, w: 180, h: 38 };
+
+  // Challenge progress
+  if (challengeDepth > 0) {
+    const beaten = depth >= challengeDepth;
+    ctx.font = `13px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = beaten ? '#aaff66' : '#ff9966';
+    ctx.fillText(beaten ? `✓ Challenge beaten! (${challengeDepth})` : `Challenge: ${depth}/${challengeDepth}`, cx, shareY + 58);
+  }
+
+  ctx.restore();
+}
+
+// Button click detection on game over screen
+canvas.addEventListener('pointerdown', e => {
+  if (state !== 'gameover') return;
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const mx = (e.clientX - rect.left) * scaleX;
+  const my = (e.clientY - rect.top) * scaleY;
+
+  if (canvas._shareBtn) {
+    const s = canvas._shareBtn;
+    if (mx >= s.x && mx <= s.x + s.w && my >= s.y && my <= s.y + s.h) {
+      doShare();
+      return;
+    }
+  }
+  // Default: retry
+  state = 'playing';
+  initGame();
+});
+
+function doShare() {
+  const url = location.origin + location.pathname + `?challenge=${depth}`;
+  const milestone = getMilestoneName(depth);
+  const text = `I reached depth ${depth} in Magma Flip${milestone ? ` (${milestone})` : ''}! Can you beat it? ${url}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Magma Flip', text, url }).catch(() => {});
+  } else {
+    navigator.clipboard.writeText(text).then(() => {
+      addFloatText(W / 2, H * 0.7, 'Copied!', '#ffcc00');
+    }).catch(() => {});
+  }
+}
+
+function getMilestoneName(d) {
+  const keys = Object.keys(MILESTONES).map(Number).sort((a, b) => b - a);
+  for (const k of keys) if (d >= k) return MILESTONES[k];
+  return '';
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ─── GAME LOOP ────────────────────────────────────────────────────────────────
+function loop(now) {
+  const dt = Math.min(now - lastTime, 50);
+  lastTime = now;
+
+  if (state === 'playing') update(dt);
+  draw(now);
+  requestAnimationFrame(loop);
+}
+lastTime = performance.now();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
